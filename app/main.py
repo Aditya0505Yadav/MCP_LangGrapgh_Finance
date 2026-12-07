@@ -88,6 +88,16 @@ async def report_docx(run_id: str, request: Request) -> Response:
     )
 
 
+def _friendly_error(exc: Exception) -> str:
+    """Turn a workflow exception into a short message the page can show."""
+    import anthropic
+
+    if isinstance(exc, anthropic.AuthenticationError):
+        return ("The Anthropic API key was rejected (401 invalid x-api-key). Put a valid "
+                "ANTHROPIC_API_KEY in .env, then restart the app.")
+    return f"{type(exc).__name__}: {str(exc)[:300]}"
+
+
 @app.post("/analyses")
 async def create_analysis(req: AnalyzeRequest) -> JSONResponse:
     svc = _svc(app)
@@ -96,7 +106,12 @@ async def create_analysis(req: AnalyzeRequest) -> JSONResponse:
         reporting_period=req.reporting_period, period_type=req.period_type,
         data_mode=req.data_mode,
     )
-    result = await svc.execute_run(created["run_id"])
+    try:
+        result = await svc.execute_run(created["run_id"])
+    except ConcurrencyError as exc:
+        raise HTTPException(status_code=423, detail=str(exc))
+    except Exception as exc:  # run is already recorded as failed and is resumable
+        raise HTTPException(status_code=502, detail=_friendly_error(exc))
     return JSONResponse(_to_jsonable({**created, **result}))
 
 

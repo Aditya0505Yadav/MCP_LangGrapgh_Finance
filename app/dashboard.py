@@ -158,7 +158,8 @@ f.addEventListener('submit',async e=>{{
   }};
   try{{
     const r=await fetch('/analyses',{{method:'POST',headers:{{'content-type':'application/json'}},body:JSON.stringify(body)}});
-    const j=await r.json();
+    const t=await r.text(); let j={{}};
+    try{{j=JSON.parse(t);}}catch(_){{j={{detail:t.slice(0,200)||('HTTP '+r.status)}};}}
     if(!r.ok){{throw new Error(j.detail||('HTTP '+r.status));}}
     window.location='/analyses/'+j.run_id+'/dashboard';
   }}catch(ex){{err.textContent='Error: '+ex.message; go.disabled=false; spin.classList.remove('on');}}
