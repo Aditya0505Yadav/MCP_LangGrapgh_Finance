@@ -14,7 +14,7 @@ The Market and Research branches run **in parallel**; the writer waits for **bot
 >
 > - Numbers are computed in **deterministic Python**; the model never invents or estimates figures.
 > - **Fixture mode** serves clearly-labeled **sample data through the real MCP transport** — it is never presented as live.
-> - **Live mode** uses a real provider (stock prices via Stooq) and labels freshness; the system **never silently falls back** from live to fixture. A free live *financials* provider is not wired by default — live financials return a labeled `provider_unavailable`, never fabricated figures.
+> - **Live mode** uses Yahoo Finance through `yfinance` for real-time quotes, daily price history and fundamentals, and labels freshness: quotes may be about 15 minutes delayed, and `yfinance` is an unofficial feed, not a licensed market-data service. The system **never silently falls back** from live to fixture. If a provider fails, the result carries a labeled error and the run ends as an incomplete explanation, never fabricated figures.
 > - Cost figures are **estimates**, not an invoice. This document does not claim anything has been deployed.
 
 ---
@@ -40,29 +40,63 @@ flowchart TD
 Both database boxes are **one** PostgreSQL service with separate logical storage:
 the SDK-managed checkpoint tables (public schema) and the application `app` schema.
 
-## 2. Workflow (nodes & edges)
+## 2. How the workflow runs, step by step
 
 ```mermaid
 flowchart TD
-    S["START: validate input (ingest)"] --> MF["market_fetch (MCP)"]
-    S --> RF["research_fetch (MCP)"]
-    MF --> MA["market_analysis (Claude)"]
-    RF --> RA["research_analysis (Claude)"]
-    MA --> V["validate (join: both branches)"]
+    U["Browser form: enter a ticker"] --> API["FastAPI: POST /analyses"]
+    API --> SVC["AnalysisService: record the run, start LangGraph"]
+    SVC --> IN["ingest (code): validate the input"]
+    IN --> MF["market_fetch (code)"]
+    IN --> RF["research_fetch (code)"]
+    MF <-->|"MCP client, Streamable HTTP"| MCP["MCP server: get_stock_data, get_company_financials"]
+    RF <-->|"MCP client, Streamable HTTP"| MCP
+    MCP <--> Y["Yahoo Finance via yfinance"]
+    MF --> MA["market_analysis: Python metrics, then Claude"]
+    RF --> RA["research_analysis: Python metrics, then Claude"]
+    MA --> V["validate (code): join both branches, then route"]
     RA --> V
-    V --> D{"data_ready?"}
-    D -->|"Yes"| W["writer (Claude synthesis)"]
-    D -->|"No"| I["incomplete explanation"]
-    W --> E["END"]
-    I --> E
+    V -->|"both branches ok"| W["writer (Claude): combine the two findings"]
+    V -->|"otherwise"| I["incomplete (code): explain what failed"]
+    W --> O["Dashboard and Word report"]
+    I --> O
+    SVC -.->|"state saved after every step"| PG[("PostgreSQL: checkpoints, traces, cost")]
 ```
 
-Retrieval, validation, routing and failure reporting are ordinary **code** nodes;
-only the three analyst/writer steps call an LLM. Splitting retrieval from analysis
-means a successful retrieval is **checkpointed before** any later model call can
-fail — so a resume re-runs only the failed step.
+**Legend:** *code* = plain Python, no AI. *Claude* = a model call. The only AI steps are the
+three Claude calls: the market analyst, the research analyst and the report writer.
 
-The join uses the multi-source edge `add_edge(["market_analysis", "research_analysis"], "validate")`, so `validate` runs **once, only after both** analyses complete.
+| # | Step | Who does it | What happens |
+|---|---|---|---|
+| 1 | Input | Browser, FastAPI | The form posts the symbol, dates and reporting period to `POST /analyses`. |
+| 2 | Start | `AnalysisService` | Records the run in Postgres (run, thread and trace ids) and calls `graph.ainvoke`. |
+| 3 | `ingest` | Code | Checks that the symbol and dates are present, before any paid call. |
+| 4 | Fetch (two, in parallel) | Code → MCP client → MCP server | `market_fetch` calls `get_stock_data`; `research_fetch` calls `get_company_financials`. The tool names are fixed in code, not chosen by an LLM. |
+| 5 | Provider | MCP server | Validates the input, asks Yahoo Finance (in a worker thread), and returns a typed result with a `status`, the data, the source and a timestamp. |
+| 6 | Metrics | Python | Computes the numbers: period return, high and low with dates, volatility, net margin, debt-to-revenue. Missing debt stays `null`, never zero. |
+| 7 | Analysts (two, in parallel) | Claude | Each receives only its metrics, sources and a data note (never the raw price table) and returns JSON findings. Each starts as soon as its own fetch is `ok`. |
+| 8 | `validate` | Code | Runs once, after both analysts. `data_ready` is true only if both branches succeeded. A deterministic route picks the writer or the incomplete result. |
+| 9 | `writer` | Claude | Receives only the two sets of findings and the sources, and writes the report with risks and limitations. It cannot add new numbers. |
+| 10 | `incomplete` | Code | Used when evidence is missing (for example an invalid symbol). Explains what failed and invents nothing. |
+| 11 | Output | App | The dashboard and the Word report are built from the run's stored state at `/analyses/{id}/dashboard` and `/analyses/{id}/report.docx`. |
+
+### Why it is built this way
+
+- **Code picks the tools, Claude only interprets.** The model never calls a tool, so behaviour is predictable and cheap. This is a workflow with three LLM roles, not an autonomous agent.
+- **Numbers come from Python.** Claude gets computed metrics, so it can explain a figure but cannot invent one.
+- **Parallel branches are safe.** Each node writes only its own keys in the shared state, so the two branches never overwrite each other.
+- **The join is a real join.** `add_edge(["market_analysis", "research_analysis"], "validate")` makes `validate` run once, only after both analyses finish.
+- **Checkpoints at step boundaries.** LangGraph saves the state to PostgreSQL after every step, keyed by `thread_id`. Fetching is a separate node from analysis, so a later model failure does not repeat paid data calls.
+
+### When something goes wrong
+
+| Situation | What happens |
+|---|---|
+| Transient tool or model error (timeout, rate limit, 5xx) | Retried, up to 3 attempts with backoff and jitter. Every attempt is a separate span in the trace. |
+| Invalid symbol or no data | Not retried. The branch is marked failed and the run ends as an `incomplete` explanation. |
+| Model refusal or unexpected crash | The run is marked `failed`, with the error saved. It is not retried blindly. |
+| A failed run | **Resume** (`POST /analyses/{id}/resume` or `python -m app.cli resume --run-id <id>`) continues from the last checkpoint and reruns only the failed step. Resume gives at-least-once external calls at step boundaries, not exactly-once. |
+| Two requests for the same run | Rejected, using a per-thread lock and a database heartbeat. |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the component map, trace hierarchy, state ownership and the acceptance-criteria mapping.
 
@@ -248,7 +282,9 @@ Official references consulted: LangGraph [graph API](https://docs.langchain.com/
 ## 12. Limitations (v1, by design)
 
 - No autonomous supervisor, agent debates, Redis, vector DB, RAG, Kubernetes, automatic trading, or human-approval gates.
-- Live **financials** provider not wired (returns labeled `provider_unavailable`). Live **stock** prices via Stooq are raw close (not split/dividend adjusted), labeled accordingly.
+- Live data comes from Yahoo Finance through `yfinance`, an unofficial feed: quotes can be about 15 minutes delayed, fundamentals are not audited filings, and the library can break if Yahoo changes. A licensed market-data provider is the production answer.
+- The MCP server's data mode (live or fixture) is set by its own environment, so the `data_mode` in a request is only recorded, not enforced.
+- The API has no authentication, and analyses run synchronously (the request waits about 20-40 seconds).
 - `app.spans.run_id` is nullable so a cross-process server span is still recorded if correlation headers are absent; it is populated in normal operation.
 - The demo runs analyses synchronously (CLI/API). A durable job queue is out of scope; resume is the recovery mechanism.
 - Cost estimates are **not** an invoice; cache-write TTL rates are derived from Anthropic's published multipliers and recorded in `app.pricing.modifiers`.
